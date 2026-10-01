@@ -43,6 +43,7 @@ from sglang.srt.disaggregation.common.utils import (
     run_on_device,
     unpack_int_lists,
 )
+from sglang.srt.disaggregation.kv_xfer_trace import TRACE as _KVXT
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.nixl.buffers import (
     PEER_STAGING_KEY,
@@ -498,6 +499,8 @@ class KVArgsRegisterInfo:
     dst_state_layer_ids: List[List[int]] = dataclasses.field(default_factory=list)
     dst_homogeneous_mem_kind: Optional[str] = None
     kv_xfer_segments: Optional[List[_KVXferPreparedSegment]] = None
+    # Decode entry each local KV entry lands in, for the prepped and DCP paths.
+    dst_entry_indices: Optional[List[int]] = None
     staging_base_ptr: int = 0
     staging_total_size: int = 0
     dst_state_data_lens: List[List[int]] = dataclasses.field(default_factory=list)
@@ -1147,6 +1150,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 parsed = self.parse_kv_status_message(msg)
                 if parsed is not None:
                     room, status, prefill_rank, reason = parsed
+                    if _KVXT.on:
+                        _KVXT.rx_status(room, status, prefill_rank, time.perf_counter())
                     self.apply_prefill_status(
                         bootstrap_room=room,
                         status=status,
@@ -1216,10 +1221,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         not prove the write into the decode's pages is over.
         """
         deadline = time.time() + NIXL_ERR_SETTLE_TIMEOUT_S if failure_seen else None
+        trace = _KVXT.cur() if _KVXT.on else None
         while True:
             all_settled = True
             for handle in handles:
                 result = self.transport.status(handle)
+                if trace is not None:
+                    trace.observe(handle, result.status)
                 if result.status is Status.FAILED:
                     logger.warning(f"NIXL transfer failed: {result.reason}")
                     return False, True
@@ -1371,6 +1379,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         src_kv_item_len = self.kv_args.kv_item_lens[0]
         bytes_per_token_to_send = num_heads_to_send * bytes_per_head_slice
+        if _KVXT.on:
+            _KVXT.slice_desc_bytes[peer_name] = int(bytes_per_token_to_send)
         bytes_per_token_dst = dst_kv_item_len // page_size
         # One run per region below relies on tokens (and src head groups) tiling
         # a slot exactly; otherwise the runs would address the wrong bytes.
@@ -1611,6 +1621,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 n_dst,
             )
             peer_info.dcp_dst_region_indices = dst_indices
+            peer_info.dst_entry_indices = dst_indices
             dst_kv_mem_kinds = [peer_info.dst_kv_mem_kinds[j] for j in dst_indices]
             dst_kv_item_lens = [peer_info.dst_kv_item_lens[j] for j in dst_indices]
             dst_mem_kind = _homogeneous_kv_mem_kind(
@@ -1673,6 +1684,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             dst_indices = self._build_transfer_dst_indices(
                 peer_info=peer_info, n_src=n_src, n_dst=n_dst
             )
+            peer_info.dst_entry_indices = dst_indices
             dst_kv_item_lens = [peer_info.dst_kv_item_lens[j] for j in dst_indices]
             dst_kv_data_lens = [
                 item_len * dst_num_slots for item_len in dst_kv_item_lens
@@ -1713,6 +1725,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             handles: List[Any] = []
             settle_timed_out = False
             room_transfer_infos = None
+            trace = (
+                _KVXT.chunk_begin(kv_chunk, worker=worker_index, queue=queue)
+                if _KVXT.on
+                else None
+            )
             try:
                 if room not in self.request_status:
                     logger.debug(
@@ -2020,16 +2037,22 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         raise RuntimeError(f"NIXL DCP transfer for room {room} failed")
 
                 settled, _ = self._await_handles(handles, failure_seen=False)
+                if trace is not None:
+                    _KVXT.chunk_settled(trace)
                 if not settled:
                     settle_timed_out = True
                     raise RuntimeError(
                         f"NIXL transfer for room {room} left a handle running "
                         f"{NIXL_ERR_SETTLE_TIMEOUT_S}s after a peer handle failed"
                     )
+                if trace is not None:
+                    trace.status = "ok"
 
                 if staging_deferred:
                     # Drain posted writes before the retry reuses this worker's
                     # packing buffers; the re-enqueued chunk stays counted.
+                    if trace is not None:
+                        trace.status = "defer"
                     continue
                 # Clear with the decrement: the failure path below reads this
                 # flag, so a raise after this point must not uncount twice.
@@ -2076,6 +2099,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     logger.exception(
                         f"Unexpected transfer worker error for room {room}"
                     )
+                if trace is not None:
+                    _KVXT.chunk_failed(trace, e)
                 # An exception raised while the batch was still being built
                 # leaves the handles posted so far running, so settle here too
                 # rather than only after the barrier.
@@ -2112,6 +2137,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # Settle first; NIXL 1.3.0 undoes a reload when an old handle fails.
                 # room_transfer_infos survives the sender's clear() of this room.
                 self._reload_invalidated_peers(room_transfer_infos or {})
+            finally:
+                if trace is not None:
+                    _KVXT.chunk_end(trace)
 
     def init_engine(self):
         backend = envs.SGLANG_DISAGGREGATION_NIXL_BACKEND.get()
@@ -2255,6 +2283,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
             self._prepare_payload_xfer(decode_kv_args)
             self._prepare_state_xfer(decode_kv_args)
+            if _KVXT.on:
+                _KVXT.peer_added(decode_kv_args, mgr=self)
 
     def _reload_invalidated_peers(self, room_transfer_infos: Dict[str, Any]) -> None:
         # NIXL drops a peer's metadata after a remote-disconnect error and never
@@ -2315,6 +2345,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         even on a non-MLA backend, for K-only state buffers (e.g. MiniMax sparse
         index) whose per-layer list must not be half-split into K/V.
         ``src_keys`` / ``dst_keys`` name the source and destination entries."""
+        t_post = time.perf_counter()
         logger.debug(f"sending kvcache to {peer_name}")
         src_entries = list(range(len(src_keys)))
         dst_entries = list(range(len(dst_keys)))
@@ -2407,11 +2438,27 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
             for src_entry, dst_entry, item_len in layers_params
         ]
-        return _require_posted(
+        handles = _require_posted(
             self._transfer_copies(peer_name, copies),
             create_msg="KVSender failed to create transfer",
             post_msg="KVSender failed to post transfer",
         )
+        if _KVXT.on:
+            if state_type is not None:
+                kind = f"st.{state_type.value}"
+            else:
+                kind = "kvd" if force_flat else "kvf"
+            _KVXT.posted(
+                handles=handles,
+                peer=peer_name,
+                kind=kind,
+                t0=t_post,
+                copies=copies,
+                nent=len(copies),
+                src=prefill_data_indices,
+                dst=dst_data_indices,
+            )
+        return handles
 
     def send_kvcache(
         self,
@@ -2419,6 +2466,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         prefill_kv_indices: npt.NDArray[np.int32],
         dst_kv_indices: npt.NDArray[np.int32],
     ) -> List[Handle]:
+        t_post = time.perf_counter()
         remote = self._peers[peer_name].remote
         if self.transport.is_prepared(
             remote=None, layout=_KV_LAYOUT
@@ -2436,7 +2484,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             dst_indices = repeat_indices_over_layers(
                 dst_kv_indices, num_layers, num_slots_dst
             )
-            return _require_posted(
+            handles = _require_posted(
                 self.transport.write_prepared(
                     src_layout=_KV_LAYOUT,
                     src_indices=src_indices,
@@ -2447,6 +2495,19 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 create_msg="KVSender failed to create prepped transfer",
                 post_msg="KVSender failed to post prepped transfer",
             )
+            if _KVXT.on:
+                _KVXT.posted(
+                    handles=handles,
+                    peer=peer_name,
+                    kind="kv",
+                    t0=t_post,
+                    nbytes=len(prefill_kv_indices) * sum(self.kv_args.kv_item_lens),
+                    ndesc=len(src_indices),
+                    nent=num_layers,
+                    src=prefill_kv_indices,
+                    dst=dst_kv_indices,
+                )
+            return handles
         return self._send_kvcache_generic(
             peer_name=peer_name,
             item_lens=self.kv_args.kv_item_lens,
@@ -2631,7 +2692,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         remote = self._peers[peer_name].remote
         handles = []
-        for seg in segments:
+        for part_idx, seg in enumerate(segments):
+            t_post = time.perf_counter()
             num_layers = seg.end - seg.start
             src_indices = repeat_indices_over_layers(
                 prefill_kv_indices, num_layers, self._num_slots_src
@@ -2639,19 +2701,31 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             dst_indices = repeat_indices_over_layers(
                 dst_kv_indices, num_layers, seg.dst_num_slots
             )
-            handles.extend(
-                _require_posted(
-                    self.transport.write_prepared(
-                        src_layout=seg.src_layout,
-                        src_indices=src_indices,
-                        remote=remote,
-                        dst_layout=seg.dst_layout,
-                        dst_indices=dst_indices,
-                    ),
-                    create_msg="KVSender failed to create mixed prepped transfer",
-                    post_msg="KVSender failed to post mixed prepped transfer",
-                )
+            posted = _require_posted(
+                self.transport.write_prepared(
+                    src_layout=seg.src_layout,
+                    src_indices=src_indices,
+                    remote=remote,
+                    dst_layout=seg.dst_layout,
+                    dst_indices=dst_indices,
+                ),
+                create_msg="KVSender failed to create mixed prepped transfer",
+                post_msg="KVSender failed to post mixed prepped transfer",
             )
+            if _KVXT.on:
+                _KVXT.posted(
+                    handles=posted,
+                    peer=peer_name,
+                    kind=f"kvm{part_idx}",
+                    t0=t_post,
+                    nbytes=len(prefill_kv_indices)
+                    * sum(self.kv_args.kv_item_lens[seg.start : seg.end]),
+                    ndesc=len(src_indices),
+                    nent=num_layers,
+                    src=prefill_kv_indices,
+                    dst=dst_kv_indices,
+                )
+            handles.extend(posted)
         return handles
 
     def send_kvcache_slice_packed(
@@ -2743,6 +2817,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_indices: npt.NDArray[np.int32],
     ):
         # Prepped path: src dlist is shared per decode_tp_size; dst is per peer.
+        t_post = time.perf_counter()
         src = self._slice_src
         assert src is not None
         assert peer_name in self._slice_dst
@@ -2762,7 +2837,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             dst.num_slots,
             page_size,
         )
-        return _require_posted(
+        handles = _require_posted(
             self.transport.write_prepared(
                 src_layout=_KV_SLICE_LAYOUT,
                 src_indices=src_indices,
@@ -2773,6 +2848,19 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             create_msg="KVSender failed to create prepped slice transfer",
             post_msg="KVSender failed to post prepped slice transfer",
         )
+        if _KVXT.on:
+            _KVXT.posted(
+                handles=handles,
+                peer=peer_name,
+                kind="kvs",
+                t0=t_post,
+                nbytes=len(src_indices) * _KVXT.slice_desc_bytes.get(peer_name, -1),
+                ndesc=len(src_indices),
+                nent=src.num_ptr_pairs,
+                src=prefill_kv_indices,
+                dst=dst_kv_indices,
+            )
+        return handles
 
     def _send_packed_kvcache(
         self,
@@ -2870,6 +2958,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if self.kv_buffer_tensors is None or staging_buffer is None:
             return None
 
+        t_post = time.perf_counter()
         k_buffers = self.kv_buffer_tensors["k_buffers"]
         v_buffers = self.kv_buffer_tensors["v_buffers"]
         page_size = self.kv_buffer_tensors["page_size"]
@@ -2939,7 +3028,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             + dst_staging_offset
             + rank_offset
         )
-        return _require_posted(
+        handles = _require_posted(
             self._transfer_copies(
                 peer_name,
                 [
@@ -2960,6 +3049,18 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             post_msg="[Staging] NIXL bulk transfer failed to post",
             create_error=RuntimeError,
         )
+        if _KVXT.on:
+            _KVXT.posted(
+                handles=handles,
+                peer=peer_name,
+                kind="stg",
+                t0=t_post,
+                nbytes=per_rank_bytes,
+                ndesc=1,
+                nent=num_layers * 2,
+                src=prefill_kv_indices,
+            )
+        return handles
 
     def _try_create_staging_strategy(self, staging_buffer):
         """Create a per-worker PrefillStagingStrategy bound to ``staging_buffer``.
@@ -3059,6 +3160,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_aux_item_lens: Optional[List[int]],
         dst_aux_index: int,
     ) -> List[Handle]:
+        t_post = time.perf_counter()
         self.validate_aux_buffers(dst_aux_ptrs, dst_aux_item_lens)
         prefill_aux_item_lens = self.kv_args.aux_item_lens
         if dst_aux_item_lens is None:
@@ -3084,11 +3186,23 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     ),
                 )
             )
-        return _require_posted(
+        handles = _require_posted(
             self._transfer_copies(peer_name, copies),
             create_msg="KVSender failed to create transfer",
             post_msg="KVSender failed to post transfer",
         )
+        if _KVXT.on:
+            _KVXT.posted(
+                handles=handles,
+                peer=peer_name,
+                kind="aux",
+                t0=t_post,
+                copies=copies,
+                nent=len(copies),
+                src=prefill_aux_index,
+                dst=dst_aux_index,
+            )
+        return handles
 
     def _send_slot_state(
         self,
@@ -3101,6 +3215,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         src_keys: Sequence[BufferKey],
         dst_keys: Sequence[BufferKey],
     ) -> List[Handle]:
+        t_post = time.perf_counter()
         # The PP helper only selects by position: slice entry indices.
         dst_entries = slice_dsa_tail_dst_ptrs_for_pp(
             list(range(len(src_keys))),
@@ -3143,11 +3258,23 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                         ranges=copy_ranges(blocks),
                     )
                 )
-        return _require_posted(
+        handles = _require_posted(
             self._transfer_copies(peer_name, copies),
             create_msg="KVSender failed to create dsa_tail transfer",
             post_msg="KVSender failed to post dsa_tail transfer",
         )
+        if _KVXT.on:
+            _KVXT.posted(
+                handles=handles,
+                peer=peer_name,
+                kind=f"st.{StateType.DSA_TAIL.value}",
+                t0=t_post,
+                copies=copies,
+                nent=len(src_keys),
+                src=src_indices,
+                dst=dst_indices,
+            )
+        return handles
 
     def _send_mamba_state(
         self,
@@ -3164,6 +3291,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_keys: Sequence[BufferKey],
     ) -> List[Handle]:
         """Transfer Mamba states via RDMA."""
+        t_post = time.perf_counter()
         assert len(prefill_state_indices) == 1, "Mamba should have single state index"
         assert len(dst_state_indices) == len(prefill_state_indices), (
             "State indices count mismatch between Prefill and Decode"
@@ -3194,11 +3322,23 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     ranges=copy_ranges([(src_offset, dst_offset, length)]),
                 )
             )
-        return _require_posted(
+        handles = _require_posted(
             self._transfer_copies(peer_name, copies),
             create_msg="Failed to create Mamba state transfer",
             post_msg="Failed to post Mamba state transfer",
         )
+        if _KVXT.on:
+            _KVXT.posted(
+                handles=handles,
+                peer=peer_name,
+                kind=f"st.{StateType.MAMBA.value}",
+                t0=t_post,
+                copies=copies,
+                nent=len(copies),
+                src=prefill_state_indices,
+                dst=dst_state_indices,
+            )
+        return handles
 
     def _send_mamba_state_slice(
         self,
@@ -3231,6 +3371,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         ``src_state_conv_shard_groups`` (see
         compute_mamba_state_slice_byte_blocks).
         """
+        t_post = time.perf_counter()
         logger.warning_once(
             "Using Mamba state slice transfer for different TP sizes. "
             f"Prefill attn_tp_size={self.state_tp_size}, "
@@ -3310,11 +3451,24 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     ),
                 )
             )
-        return _require_posted(
+        handles = _require_posted(
             self._transfer_copies(peer_name, copies),
             create_msg="Failed to create Mamba state slice transfer",
             post_msg="Failed to post Mamba state slice transfer",
         )
+        if _KVXT.on:
+            _KVXT.posted(
+                handles=handles,
+                peer=peer_name,
+                kind=f"st.{StateType.MAMBA.value}",
+                t0=t_post,
+                copies=copies,
+                # Counted per block: each sliced block is its own address pair.
+                nent=sum(len(c.ranges) for c in copies),
+                src=prefill_state_indices,
+                dst=dst_state_indices,
+            )
+        return handles
 
     def _send_swa_state_slice(
         self,
@@ -3741,6 +3895,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             info.dst_port for info in self.transfer_infos[room].values()
         )
         shard_idx = session_port_sum % len(self.transfer_queues)
+        if _KVXT.on:
+            _KVXT.enqueued(
+                kv_chunk, shard=shard_idx, queue=self.transfer_queues[shard_idx]
+            )
         self.transfer_queues[shard_idx].put(kv_chunk)
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
@@ -3839,7 +3997,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
                 if len(self.transfer_infos[room]) == required_dst_info_num:
                     logger.debug(f"{room=} is bootstrapped")
-                    self._on_transfer_info_ready(room)
+                    # Read first: the held sends this queues may conclude the
+                    # room and drop its transfer info before the trace reads it.
+                    room_infos = self.transfer_infos[room]
+                    decode_prefix_len = self._on_transfer_info_ready(room)
+                    if _KVXT.on:
+                        _KVXT.room_ready(room, room_infos, decode_prefix_len)
 
         def bootstrap_thread_guarded():
             try:
@@ -3976,7 +4139,42 @@ class NixlKVSender(CommonKVSender):
 
 
 class NixlKVReceiver(CommonKVReceiver):
-    pass
+    def clear(self) -> None:
+        super().clear()
+        if _KVXT.on:
+            _KVXT.rx_end(self.bootstrap_room, "clear")
+
+    def send_metadata(self, kv_indices, *args, **kwargs):
+        t_publish = time.perf_counter()
+        super().send_metadata(kv_indices, *args, **kwargs)
+        if _KVXT.on and self.conclude_state is None and self.bootstrap_infos:
+            # send_metadata(kv_indices, aux_index, state_indices, decode_prefix_len)
+            params = dict(
+                zip(("aux_index", "state_indices", "decode_prefix_len"), args)
+            )
+            params.update(kwargs)
+            _KVXT.meta_sent(
+                room=self.bootstrap_room,
+                t_publish=t_publish,
+                kv_indices=kv_indices,
+                aux_index=params.get("aux_index"),
+                state_indices=params.get("state_indices"),
+                decode_prefix_len=params.get("decode_prefix_len"),
+                targets=self.bootstrap_infos,
+                nresp=self.required_prefill_response_num,
+            )
+
+    def poll(self) -> KVPoll:
+        was_concluded = self.conclude_state is not None
+        status = super().poll()
+        if _KVXT.on and not was_concluded:
+            if status in (KVPoll.Success, KVPoll.Failed):
+                _KVXT.rx_end(
+                    self.bootstrap_room, "ok" if status == KVPoll.Success else "fail"
+                )
+            else:
+                _KVXT.rx_poll(self.bootstrap_room)
+        return status
 
 
 class NixlKVBootstrapServer(CommonKVBootstrapServer):

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, publish, reset_context
 from sglang.srt.sampling.forced_token_ids import ForcedTokenIds
@@ -17,6 +18,10 @@ from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.sampling_params import FORCED_TOKEN_IDS_KEY
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.eagle_utils import eagle_sample
+from sglang.srt.speculative.eagle_worker_common import (
+    STOCK_SPECULATIVE_RUNTIME_HOOKS,
+    accept_draft_tree,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -77,6 +82,7 @@ def _verify_round(*, greedy, generator):
         retrieve_index=torch.arange(BATCH * TOKENS, device=device).view(BATCH, TOKENS),
         retrieve_next_token=next_token.expand(BATCH, TOKENS).contiguous().to(device),
         retrieve_next_sibling=torch.full((BATCH, TOKENS), -1, device=device),
+        custom_mask=None,
     )
     sampling_info = SimpleNamespace(
         facts=SamplingFacts(all_greedy=greedy),
@@ -88,6 +94,7 @@ def _verify_round(*, greedy, generator):
         temperatures=torch.ones((BATCH, 1), device=device),
         top_ks=None,
         top_ps=None,
+        min_ps=None,
     )
     batch = SimpleNamespace(
         device=device,
@@ -113,22 +120,37 @@ class TestEagleForcedTokens(CustomTestCase):
             get_parallel().override(tp_group=SimpleNamespace(world_size=1))
         )
 
-    def _check(self, greedy):
+    def _check(self, greedy, *, worker_entry=False):
         generator = torch.Generator().manual_seed(0)
         for _ in range(8):
             batch, verify_input, logits, forced, generated, keep = _verify_round(
                 greedy=greedy, generator=generator
             )
-            predict, accept_lens, accept_index = eagle_sample(
-                verify_input,
-                batch,
-                SimpleNamespace(
-                    next_token_logits=logits, next_token_logits_vocab_shard=None
-                ),
-                logits,
-                batch.sampling_info,
-                watermark=False,
+            logits_output = SimpleNamespace(
+                next_token_logits=logits, next_token_logits_vocab_shard=None
             )
+            if worker_entry:
+                accept = accept_draft_tree(
+                    batch,
+                    logits,
+                    batch.sampling_info,
+                    watermark=False,
+                    verify_input=verify_input,
+                    logits_output=logits_output,
+                    speculative_runtime_hooks=STOCK_SPECULATIVE_RUNTIME_HOOKS,
+                )
+                predict = accept.tokens
+                accept_lens = accept.accept_lens
+                accept_index = accept.accept_index
+            else:
+                predict, accept_lens, accept_index = eagle_sample(
+                    verify_input,
+                    batch,
+                    logits_output,
+                    logits,
+                    batch.sampling_info,
+                    watermark=False,
+                )
             accept_lens = accept_lens.cpu()
             emitted = predict[accept_index.clamp(min=0)].cpu()
             for i, ids in forced.items():
@@ -141,10 +163,22 @@ class TestEagleForcedTokens(CustomTestCase):
                 )
 
     def test_greedy_verify_emits_the_forced_tokens(self):
-        self._check(greedy=True)
+        # The runtime optimization fuses the greedy chain tail (_chain_accept).
+        for fused in (False, True):
+            with self.subTest(fused_chain_accept=fused):
+                with envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(fused):
+                    self._check(greedy=True)
 
     def test_sampled_verify_emits_the_forced_tokens(self):
         self._check(greedy=False)
+
+    def test_worker_verify_entry_carries_the_forced_tokens(self):
+        """The worker verifies through accept_draft_tree, with the runtime hooks'
+        local keys under the NV mega runtime; it must emit the forced ids too."""
+        for greedy, fused in ((True, False), (True, True), (False, False)):
+            with self.subTest(greedy=greedy, fused_chain_accept=fused):
+                with envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(fused):
+                    self._check(greedy=greedy, worker_entry=True)
 
 
 if __name__ == "__main__":

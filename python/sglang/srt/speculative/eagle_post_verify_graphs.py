@@ -155,6 +155,8 @@ class EaglePostVerifyGraphs:
                 batch.return_logprob
                 and logits_output.next_token_logits_vocab_shard is not None
             )
+            # the graphs have no static input for forced ids
+            or info.forced_token_ids is not None
         ):
             return None
         return (
@@ -282,6 +284,7 @@ def _sample(slot: SimpleNamespace, local_keys: LocalKeysFn) -> tuple:
         logit_bias=None,
         sampling_seeds=None,
         watermark=None,
+        forced_token_ids=None,
         facts=slot.facts,
         temperatures=staged.get("temperatures", unused),
         top_ks=staged.get("top_ks", unused),

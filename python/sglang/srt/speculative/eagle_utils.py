@@ -33,6 +33,7 @@ from sglang.srt.layers.sampling_renorm import (
 from sglang.srt.mem_cache.allocation import alloc_for_spec_decode
 from sglang.srt.mem_cache.allocation_sizing import decode_alloc_targets
 from sglang.srt.runtime_context import get_spec
+from sglang.srt.sampling.forced_token_ids import force_probs_, force_tokens
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
     key_splits,
@@ -835,6 +836,16 @@ def eagle_sample(
         logits = logits_output.gather_vocab_shard()
         vocab_shard = None
 
+    # Forced-token-ids debug feature: per verify row, the forced id or NOT_FORCED.
+    forced_token_ids = batch.sampling_info.forced_token_ids
+    forced_tokens = (
+        forced_token_ids.lookup(
+            verify_input.positions, rows_per_req=verify_input.draft_token_num
+        )
+        if forced_token_ids is not None
+        else None
+    )
+
     return _tree_accept(
         verify_input=verify_input,
         batch=batch,
@@ -849,6 +860,7 @@ def eagle_sample(
         simulated_acc_len_rng=simulated_acc_len_rng,
         sparse_bonus_argmax=sparse_bonus_argmax,
         local_keys=local_keys,
+        forced_tokens=forced_tokens,
     )
 
 
@@ -867,8 +879,10 @@ def _tree_accept(
     simulated_acc_len_rng: Optional[torch.Generator],
     sparse_bonus_argmax: bool,
     local_keys: Optional[LocalKeysFn],
+    forced_tokens: Optional[torch.Tensor] = None,
 ):
-    """A gather it still needs is published to ``logits_output``."""
+    """A gather it still needs is published to ``logits_output``. forced_tokens:
+    per verify row, the forced id or NOT_FORCED (SGLANG_ENABLE_FORCED_TOKEN_IDS)."""
     from sglang.srt.layers.dp_attention import (
         is_dp_attention_enabled,
     )
@@ -945,6 +959,8 @@ def _tree_accept(
             if sharded_predict is None
             else sharded_predict
         )
+        if forced_tokens is not None:
+            target_predict = force_tokens(target_predict, forced_tokens)
         target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
         if fused_verify:
             accept_lens, accept_index = _chain_accept(
@@ -988,7 +1004,10 @@ def _tree_accept(
     elif vocab_shard is not None:
         # temperature-only rows: a Gumbel-max target sample per row, then the greedy
         # check against it (exact for a topk-1 chain, whose drafts are deterministic)
-        target_predict = sharded_predict.reshape(bs, verify_input.draft_token_num)
+        target_predict = sharded_predict
+        if forced_tokens is not None:
+            target_predict = force_tokens(target_predict, forced_tokens)
+        target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
         if fused_verify:
             _chain_accept(
                 predict=predict,
@@ -1025,6 +1044,8 @@ def _tree_accept(
             verify_width=verify_input.draft_token_num,
             max_top_k=uno_target_max_top_k,
         )
+        if forced_tokens is not None:
+            target_predict = force_tokens(target_predict, forced_tokens)
         if fused_verify:
             _chain_accept(
                 predict=predict,
@@ -1090,6 +1111,10 @@ def _tree_accept(
                     sampling_info.min_ps, verify_input.draft_token_num, dim=0
                 ),
             )
+        if forced_tokens is not None:
+            # The kernel never accepts a draft without target mass and samples the
+            # bonus from relu(target - draft), so a one-hot row emits its forced id.
+            force_probs_(target_probs, forced_tokens)
         target_probs = target_probs.reshape(bs, verify_input.draft_token_num, -1)
         draft_probs = (
             verify_input.draft_probs

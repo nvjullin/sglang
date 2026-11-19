@@ -156,6 +156,7 @@ def _round(bs, generator, vocab=VOCAB):
             logit_bias=None,
             sampling_seeds=None,
             watermark=None,
+            forced_token_ids=None,
             temperatures=None,
             top_ks=None,
             top_ps=None,

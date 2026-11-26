@@ -607,5 +607,6 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_delayer_kv_high_watermark",
     "disable_mamba_decode_tracking",
     "allowed_local_media_paths",
+    "enable_hicache_write_back_device_anchor_lookup",
 )
 # fmt: on

@@ -608,5 +608,6 @@ POSITIONAL_FIELD_ORDER = (
     "disable_mamba_decode_tracking",
     "allowed_local_media_paths",
     "enable_hicache_write_back_device_anchor_lookup",
+    "enable_hicache_exclusive_l3",
 )
 # fmt: on

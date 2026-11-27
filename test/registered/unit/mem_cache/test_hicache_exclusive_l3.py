@@ -37,6 +37,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.l2_transfer import TransferCompletion
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitKind
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -247,6 +248,8 @@ def _build_cache(
     )
     server_args._mamba_cache_chunk_size = max(FLA_CHUNK_SIZE, _PAGE)
     set_global_server_args_for_scheduler(server_args)
+    # Set before init_hicache, which attaches the layer wait stats to it.
+    cache.metrics_collector = mock.Mock()
     with mock.patch.multiple(
         exclusive_l3, WATERMARK=watermark, MAX_INFLIGHT_TOKENS=max_inflight_tokens
     ):
@@ -262,7 +265,6 @@ def _build_cache(
     ]
     cc.l2_transfer_engine = _StagedL2Engine(counter)
     cc.prefetch_capacity_limit = max(cc.prefetch_capacity_limit, cc.mem_pool_host.size)
-    cache.metrics_collector = mock.Mock()
     writes = mock.Mock(side_effect=cc.write_storage)
     cc.write_storage = writes
     return cache, allocator, writes
@@ -543,6 +545,72 @@ class _ExclusiveL3Suite:
                 nprocs=2,
                 join=True,
             )
+
+    def _one_layered_step(self, read):
+        """Run ``read(counter, num_layers)`` as one forward step of a batch
+        whose host hit is being loaded back layer by layer; returns the
+        metrics call that reports the step, the stage's layer count and the
+        batch's load slot."""
+        self._build()
+        self._insert_seqs(_DEVICE_SEQS + 1)
+        _, consumer_index = self._load_back_for_a_batch(_seq(0))
+        counter = self.cc.layer_done_counter
+        # What the TP worker does for this batch, then for the next one.
+        counter.set_consumer(consumer_index)
+        read(counter, counter.num_layers)
+        counter.set_consumer(-1)
+        self.engine.finish_loads()
+        report = self.cache.metrics_collector.increment_layered_load_step
+        return report, counter.num_layers, consumer_index
+
+    def test_a_layered_step_reading_every_layer_waits_on_every_layer(self):
+        def read(counter, num_layers):
+            kv_pool = self.allocator.get_kvcache()
+            for layer in range(num_layers):
+                kv_pool.get_key_buffer(layer)
+                kv_pool.get_value_buffer(layer)
+                # As the DSA index-K accessor (IndexKeyCache.get_local_buffer).
+                counter.wait_until(layer, kind=LayerWaitKind.INDEX_K)
+
+        report, num_layers, consumer_index = self._one_layered_step(read)
+        report.assert_called_once_with(
+            waits={
+                "kv": num_layers,
+                "index_k": num_layers,
+                "graph_event": 0,
+                "barrier": 0,
+            },
+            unwaited_layers=0,
+        )
+        # The batch's later steps (its decodes, often graph replays that wait
+        # on nothing) still carry the slot; once read, the load counts no more.
+        counter = self.cc.layer_done_counter
+        counter.set_consumer(consumer_index)
+        counter.set_consumer(-1)
+        report.assert_called_once()
+
+    def test_a_step_waiting_only_on_the_first_layer_counts_unwaited_reads(self):
+        def read(counter, num_layers):
+            # A fused path that waits once, then reads every layer.
+            self.allocator.get_kvcache().get_key_buffer(0)
+
+        report, num_layers, _ = self._one_layered_step(read)
+        report.assert_called_once_with(
+            waits={"kv": 1, "index_k": 0, "graph_event": 0, "barrier": 0},
+            unwaited_layers=num_layers - 1,
+        )
+
+    def test_a_barrier_covers_a_replay_that_skips_the_accessors(self):
+        def read(counter, num_layers):
+            # As the prefill graph runner's full-replay barrier
+            # (_wait_for_layer_loads).
+            counter.wait_until(num_layers - 1, kind=LayerWaitKind.BARRIER)
+
+        report, _, _ = self._one_layered_step(read)
+        report.assert_called_once_with(
+            waits={"kv": 0, "index_k": 0, "graph_event": 0, "barrier": 1},
+            unwaited_layers=0,
+        )
 
     def test_flag_off_writes_each_page_to_l3_at_host_insert(self):
         self._build(exclusive=False)

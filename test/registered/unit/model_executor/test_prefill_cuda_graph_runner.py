@@ -3,19 +3,21 @@
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
 import sglang.srt.model_executor.model_runner_components.cuda_graph_setup as graph_setup
 import sglang.srt.model_executor.runner.prefill_cuda_graph_runner as runner_module
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.cache_controller import LayerDoneCounter
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.managers.scheduler_components.dp_attn import (
     _local_prefill_cuda_graph_vote,
 )
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitStats
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
 )
@@ -32,6 +34,10 @@ from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
+)
+from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
+    HiCacheGraphEvents,
+    LayerEventWait,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context
@@ -772,6 +778,42 @@ class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
             counter.complete(0, layer)
         waiter.join(timeout=5)
         self.assertFalse(waiter.is_alive())
+
+    def test_breakable_replay_counts_its_bound_load_waits(self):
+        """A breakable replay orders its captured state reads after their loads
+        through graph wait nodes, not wait_until; the layer wait stats must
+        count those layers as waited, not as unwaited reads."""
+        counter = LayerDoneCounter(num_layers=3)
+        load_events = [SimpleNamespace(cuda_event=1000 + layer) for layer in range(3)]
+        counter.events = [
+            SimpleNamespace(
+                load_events=load_events,
+                wait=lambda layer: None,
+                finish_event=SimpleNamespace(query=lambda: True),
+            )
+        ] * counter.num_counters
+        collector = Mock()
+        counter.wait_stats = LayerWaitStats(num_layers=3, metrics_collector=collector)
+        graph_events = HiCacheGraphEvents.__new__(HiCacheGraphEvents)
+        graph_events.pool = SimpleNamespace(
+            start_layer=0, layer_transfer_counter=counter
+        )
+        graph_events.ready_events = {1: SimpleNamespace(cuda_event=100)}
+        # Layer 1's state read is captured, its wait node already bound to this
+        # slot's load event, so bind() leaves the graph as is.
+        bindings = [[LayerEventWait(node=None, layer=1, event_handle=1001)]]
+
+        counter.set_consumer(counter.update_producer())
+        # The eager attention layers' KV reads.
+        counter.wait_until(0)
+        counter.wait_until(2)
+        graph_events.bind([SimpleNamespace()], bindings)
+        counter.set_consumer(-1)
+
+        collector.increment_layered_load_step.assert_called_once_with(
+            waits={"kv": 2, "index_k": 0, "graph_event": 1, "barrier": 0},
+            unwaited_layers=0,
+        )
 
 
 if __name__ == "__main__":

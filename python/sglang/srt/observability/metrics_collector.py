@@ -2807,6 +2807,34 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
             labelnames=list(labels.keys()) + ["reason", "pool"],
         )
 
+        self.hicache_layered_load_steps = Counter(
+            name="sglang:hicache_layered_load_steps_total",
+            documentation="Forward steps that read a batch whose KV was still "
+            "being loaded back from host layer by layer.",
+            labelnames=labels.keys(),
+        )
+
+        self.hicache_layer_waits = Counter(
+            name="sglang:hicache_layer_waits_total",
+            documentation="Distinct layers that those steps waited on, summed "
+            "over steps, by kind: kv (a KV pool accessor), index_k (a DSA "
+            "index-K accessor), graph_event (a breakable CUDA graph's wait node "
+            "bound to the layer's load event) or barrier (one wait on layer L "
+            "standing for layers 0..L, issued where a CUDA graph replay skips "
+            "the accessors).",
+            labelnames=list(labels.keys()) + ["kind"],
+        )
+
+        self.hicache_unwaited_layer_reads = Counter(
+            name="sglang:hicache_unwaited_layer_reads_total",
+            documentation="Layers of those steps that no wait covered, where a "
+            "barrier on layer L covers layers 0..L. A read path that skips its "
+            "per-layer wait, and so can read a layer before its load-back lands, "
+            "counts here; 0 while every restored layer is read through a waiting "
+            "accessor.",
+            labelnames=labels.keys(),
+        )
+
     def increment_eviction_num_tokens(self, num_tokens: int) -> None:
         self.eviction_num_tokens.labels(**self.labels).inc(num_tokens)
 
@@ -2835,6 +2863,14 @@ class RadixCacheMetricsCollector(_StatLoggerDIMixin):
         self.hicache_dropped_tokens.labels(**self.labels, reason=reason, pool=pool).inc(
             num_tokens
         )
+
+    def increment_layered_load_step(
+        self, waits: Dict[str, int], unwaited_layers: int
+    ) -> None:
+        self.hicache_layered_load_steps.labels(**self.labels).inc()
+        for kind, num_layers in waits.items():
+            self.hicache_layer_waits.labels(**self.labels, kind=kind).inc(num_layers)
+        self.hicache_unwaited_layer_reads.labels(**self.labels).inc(unwaited_layers)
 
     def init_linker_metrics(self) -> None:
         """Create the external cache linker series; only caches with a linker call this."""

@@ -90,6 +90,7 @@ from sglang.srt.mem_cache.kv.plan import (
     TREE_TOKEN,
     TREE_WINDOW,
 )
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitStats
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_events import StorageEventReducer, page_rows
@@ -713,6 +714,13 @@ class UnifiedRadixCache(BasePrefixCache):
                     reason=reason,
                     pool=PoolName.KV.value,
                 )
+        # Count how the forward's per-layer waits cover layered load-backs.
+        if self.metrics_collector is not None and self.cache_controller is not None:
+            counter = self.cache_controller.layer_done_counter
+            counter.wait_stats = LayerWaitStats(
+                num_layers=counter.num_layers,
+                metrics_collector=self.metrics_collector,
+            )
         self.load_back_threshold = 10
         self.prefetch_stop_policy = get_memory().hicache_storage_prefetch_policy
 

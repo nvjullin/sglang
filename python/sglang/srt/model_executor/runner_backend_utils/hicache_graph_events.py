@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from sglang.srt.mem_cache.kv.decl import STATE_PART
+from sglang.srt.mem_cache.layer_wait_stats import LayerWaitKind
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.cuda_utils import (
     checkCudaErrors,
     rt,
@@ -50,7 +51,7 @@ def wait_for_layer_loads(pool: KVCache) -> None:
         return
     # CPU futures may resolve independently and run a callback at each wait.
     for layer in range(counter.num_layers):
-        counter.wait_until(layer)
+        counter.wait_until(layer, kind=LayerWaitKind.BARRIER)
 
 
 class HiCacheGraphEvents:
@@ -106,6 +107,13 @@ class HiCacheGraphEvents:
                     layer: load_events[layer - self.pool.start_layer]
                     for layer in self.ready_events
                 }
+                if counter.wait_stats is not None:
+                    for waits in bindings:
+                        for wait in waits:
+                            counter.wait_stats.record(
+                                LayerWaitKind.GRAPH_EVENT,
+                                wait.layer - self.pool.start_layer,
+                            )
             else:
                 # CPU futures can complete independently and run layer callbacks.
                 wait_for_layer_loads(self.pool)

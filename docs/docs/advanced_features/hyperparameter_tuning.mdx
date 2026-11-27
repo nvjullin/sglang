@@ -83,6 +83,7 @@ By default, CUDA graph is enabled only for small batch sizes (e.g., less than 16
 However, for some models, especially at large tensor parallelism sizes, CUDA graph can be useful for batch sizes up to 512 or 768.
 Therefore, it may be beneficial to increase `--cuda-graph-max-bs-decode` to a larger value.
 Note that CUDA graph consumes more memory, so you may need to reduce `--mem-fraction-static` at the same time.
+With DP attention, each attention-DP rank runs up to `--max-running-requests` / `--attn-dp-size` requests. If you set `--cuda-graph-max-bs-decode` yourself, keep it at or above that per-rank cap: a rank whose running batch exceeds the largest captured batch size runs its decode and speculative verify steps eagerly, which is much slower.
 
 ### Tune `--dp-size` and `--tp-size`
 

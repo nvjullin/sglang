@@ -103,8 +103,10 @@ class LayerLoadingEvent:
 class LayerDoneCounter:
     def __init__(self, num_layers: int):
         self.num_layers = num_layers
-        # extra producer and consumer counters for overlap mode
-        self.num_counters = 3
+        # One slot per batch a PP stage keeps in flight, each may hold an unfinished
+        # load-back; plus the extra producer and consumer counters of overlap mode.
+        parallel = get_parallel()
+        self.num_counters = parallel.pp_size + parallel.pp_async_batch_depth + 2
         self.events = [LayerLoadingEvent(num_layers) for _ in range(self.num_counters)]
         self.producer_index = -1
         self.consumer_index = -1

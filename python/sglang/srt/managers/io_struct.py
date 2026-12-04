@@ -1347,8 +1347,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     token_ids_logprob_rows: Optional[List[List[int]]] = None
     # Internal: the scheduler overwrites it on receipt; see Req.filler_seed.
     filler_seed: Optional[int] = None
-    # Internal (PD decode, SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT): set by the DP
-    # controller when it places a handed-back request; its KVReceiver skips BOOTSTRAP.
+    # Internal (PD decode late DP placement): set by the DP controller when it
+    # places a handed-back request; its KVReceiver skips BOOTSTRAP.
     decode_late_placed: bool = False
 
     def wrap_pickle_fields(self):
@@ -2608,9 +2608,9 @@ class AbortReq(BaseReq, kw_only=True):
 
 
 class DecodePlacementReq(BaseReq, kw_only=True):
-    """Decode DP rank to DP controller (SGLANG_DISAGG_DECODE_LATE_DP_PLACEMENT): the
-    request ``rid`` reached prefill readiness and was released here, ready to place;
-    or, with ``failure_reason``, prefill failed the room after it was handed back."""
+    """Decode DP rank to DP controller (late DP placement): the request ``rid``
+    reached prefill readiness and was released here, ready to place; or, with
+    ``failure_reason``, prefill failed the room after it was handed back."""
 
     bootstrap_room: int
     home_dp_rank: int

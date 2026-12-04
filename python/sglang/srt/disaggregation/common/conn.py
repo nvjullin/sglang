@@ -53,9 +53,6 @@ from sglang.srt.disaggregation.common.wire import (
     negotiate_versions,
 )
 from sglang.srt.disaggregation.mode import DisaggregationMode
-
-if TYPE_CHECKING:
-    from sglang.srt.disaggregation.late_dp_placement import HandedBackRooms
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_DECODE,
@@ -92,6 +89,9 @@ from sglang.srt.utils.network import (
     get_local_ip_auto,
     get_zmq_socket_on_host,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.disaggregation.late_dp_placement import HandedBackRooms
 
 logger = logging.getLogger(__name__)
 
